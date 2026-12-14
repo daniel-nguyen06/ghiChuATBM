@@ -8,20 +8,28 @@ import androidx.compose.ui.unit.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.material.icons.*
 import androidx.compose.ui.text.font.*
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.*
 import androidx.compose.material3.*
 import androidx.compose.material.icons.filled.*
 
+/**
+ * Màn hình khóa. Có PIN thì mở bằng PIN (kiểm tra trên máy, không cần mạng);
+ * có thể chuyển sang nhập mật khẩu, khi đó Firebase xác thực lại.
+ */
 @Composable
 fun LockScreen(
     name: String,
+    hasPin: Boolean,
     onUnlock: (password: String, onResult: (String?) -> Unit) -> Unit,
+    onUnlockPin: (pin: String, onResult: (String?) -> Unit) -> Unit,
     onLogout: () -> Unit
 ) {
-    var password by remember { mutableStateOf("") }
+    var usePin by remember { mutableStateOf(hasPin) }
+    var secret by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
-    val canSubmit = password.isNotEmpty() && !loading
+    val canSubmit = !loading && if (usePin) secret.length >= 4 else secret.isNotEmpty()
 
     Column(
         Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()
@@ -35,7 +43,10 @@ fun LockScreen(
                     Spacer(Modifier.width(14.dp))
                     Column {
                         Text("Đã khóa", fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, color = Color.White)
-                        Text("Nhập mật khẩu để tiếp tục, $name", fontSize = 12.sp, color = Color.White.copy(alpha = 0.75f))
+                        Text(
+                            if (usePin) "Nhập mã PIN để tiếp tục, $name" else "Nhập mật khẩu để tiếp tục, $name",
+                            fontSize = 12.sp, color = Color.White.copy(alpha = 0.75f)
+                        )
                     }
                 }
             }
@@ -43,7 +54,14 @@ fun LockScreen(
         Entrance(1, Modifier.fillMaxWidth()) {
             Bento3DCard(Modifier.fillMaxWidth()) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    BentoTextField(password, { password = it; error = null }, "Mật khẩu", password = true)
+                    if (usePin) {
+                        BentoTextField(
+                            secret, { if (it.length <= 8 && it.all { c -> c in '0'..'9' }) { secret = it; error = null } },
+                            "Mã PIN", password = true, keyboardType = KeyboardType.NumberPassword
+                        )
+                    } else {
+                        BentoTextField(secret, { secret = it; error = null }, "Mật khẩu", password = true)
+                    }
                     error?.let { Text(it, color = BentoColors.Danger, fontSize = 13.sp) }
                 }
             }
@@ -56,7 +74,8 @@ fun LockScreen(
                 onClick = {
                     if (canSubmit) {
                         loading = true
-                        onUnlock(password) { r -> loading = false; error = r; if (r != null) password = "" }
+                        val done: (String?) -> Unit = { r -> loading = false; error = r; if (r != null) secret = "" }
+                        if (usePin) onUnlockPin(secret, done) else onUnlock(secret, done)
                     }
                 }
             ) {
@@ -67,6 +86,16 @@ fun LockScreen(
                     color = if (canSubmit) Color.White else BentoColors.InkSoft
                 )
             }
+        }
+        if (hasPin) {
+            Text(
+                if (usePin) "Dùng mật khẩu thay cho PIN" else "Dùng mã PIN",
+                modifier = Modifier.fillMaxWidth()
+                    .clickable(enabled = !loading) { usePin = !usePin; secret = ""; error = null }
+                    .padding(8.dp),
+                textAlign = TextAlign.Center, fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold, color = BentoColors.GreenDeep
+            )
         }
         Text(
             "Đăng xuất",

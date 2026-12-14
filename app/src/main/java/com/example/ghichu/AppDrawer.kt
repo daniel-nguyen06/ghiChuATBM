@@ -20,6 +20,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Settings
@@ -47,7 +49,10 @@ import androidx.compose.ui.unit.sp
 fun AppDrawer(
     profile: UserProfile,
     onChangePassword: (oldPassword: String, newPassword: String, onResult: (String?) -> Unit) -> Unit,
-    onLogout: () -> Unit
+    onLogout: () -> Unit,
+    onOpenSecurity: () -> Unit,
+    onOpenVault: () -> Unit,
+    onImport: () -> Unit
 ) {
     var showPassword by remember { mutableStateOf(false) }
     var showLogout by remember { mutableStateOf(false) }
@@ -114,6 +119,35 @@ fun AppDrawer(
                 bubbleBg = BentoColors.Mint,
                 bubbleTint = BentoColors.GreenDeep,
                 onClick = { showPassword = true }
+            )
+
+            SectionTitle("BẢO MẬT VÀ CHIA SẺ")
+
+            DrawerItem(
+                icon = Icons.Default.CheckCircle,
+                title = "Trung tâm bảo mật",
+                subtitle = "Điểm bảo mật và nhật ký hoạt động",
+                bubbleBg = BentoColors.Mint,
+                bubbleTint = BentoColors.GreenDeep,
+                onClick = onOpenSecurity
+            )
+
+            DrawerItem(
+                icon = Icons.Default.Lock,
+                title = "Ghi chú ẩn",
+                subtitle = "Kho riêng, mở bằng PIN hoặc vân tay",
+                bubbleBg = BentoColors.Mint,
+                bubbleTint = BentoColors.GreenDeep,
+                onClick = onOpenVault
+            )
+
+            DrawerItem(
+                icon = Icons.Default.Add,
+                title = "Nhập ghi chú",
+                subtitle = "Mở ghi chú mã hóa được chia sẻ",
+                bubbleBg = BentoColors.Mint,
+                bubbleTint = BentoColors.GreenDeep,
+                onClick = onImport
             )
 
             SectionTitle("TÙY CHỈNH")

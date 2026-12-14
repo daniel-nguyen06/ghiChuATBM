@@ -19,6 +19,10 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.runtime.mutableLongStateOf
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -94,12 +98,23 @@ fun NotesRoot(vm: AppViewModel) {
     val profile by vm.profile.collectAsStateWithLifecycle()
     val locked by vm.locked.collectAsStateWithLifecycle()
     val expired by vm.sessionExpired.collectAsStateWithLifecycle()
+    val hasPin by vm.hasPin.collectAsStateWithLifecycle()
 
     when {
         !ready -> Unit
-        userId == null -> AuthScreen(onLogin = vm::login, onRegister = vm::register)
+        userId == null -> AuthScreen(
+            onLogin = vm::login,
+            onRegister = vm::register,
+            onResetPassword = vm::sendPasswordReset
+        )
         profile == null -> Unit
-        locked -> LockScreen(profile!!.name, onUnlock = vm::unlock, onLogout = vm::logout)
+        locked -> LockScreen(
+            name = profile!!.name,
+            hasPin = hasPin,
+            onUnlock = vm::unlock,
+            onUnlockPin = vm::unlockWithPin,
+            onLogout = vm::logout
+        )
         else -> NotesApp(vm, profile!!)
     }
 
@@ -113,21 +128,48 @@ fun NotesRoot(vm: AppViewModel) {
 private sealed interface Page {
     data class Tab(val screen: Screen) : Page
     data class Edit(val id: Long) : Page
+    data class Sub(val extra: Extra) : Page
 }
+
+/** Các trang phụ mở từ menu bên trái. */
+private enum class Extra { Security, Vault }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun NotesApp(vm: AppViewModel, profile: UserProfile) {
     val scope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
-    val notes by vm.notes.collectAsStateWithLifecycle()
+    val allNotes by vm.notes.collectAsStateWithLifecycle()
 
     // Mở app là vào Trang chủ (hiển thị ghi chú gần đây)
     var screen by remember { mutableStateOf(Screen.Home) }
     var editingId by remember { mutableStateOf<Long?>(null) }
-    val page: Page = editingId?.let { Page.Edit(it) } ?: Page.Tab(screen)
+    var extra by remember { mutableStateOf<Extra?>(null) }
+    val page: Page = editingId?.let { Page.Edit(it) }
+        ?: extra?.let { Page.Sub(it) }
+        ?: Page.Tab(screen)
 
     val hasPin by vm.hasPin.collectAsStateWithLifecycle()
+    // Kho ẩn chỉ được theo dõi (và giải mã) khi đang mở; đóng kho là danh sách bị xóa khỏi bộ nhớ
+    val hiddenNotes = if (extra == Extra.Vault) {
+        vm.hiddenNotes.collectAsStateWithLifecycle().value
+    } else emptyList()
+
+    var vaultSetPin by remember { mutableStateOf(false) }
+    var vaultAuth by remember { mutableStateOf(false) }
+    var showImport by remember { mutableStateOf(false) }
+
+    // Ghi chú hẹn giờ: ẩn ngay khi hết giờ (DB được dọn sau đó vài giây)
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val hasTimed = allNotes.any { it.expiresAt > 0 } || hiddenNotes.any { it.expiresAt > 0 }
+    LaunchedEffect(hasTimed) {
+        while (hasTimed) {
+            now = System.currentTimeMillis()
+            delay(1000)
+        }
+    }
+    val notes = allNotes.filter { it.expiresAt == 0L || it.expiresAt > now }
+    val vaultNotes = hiddenNotes.filter { it.expiresAt == 0L || it.expiresAt > now }
     var pendingNote by remember { mutableStateOf<Note?>(null) }      // ghi chú khóa đang chờ xác thực
     var unlockedContent by remember { mutableStateOf<String?>(null) } // nội dung đã giải mã, chỉ giữ khi đang sửa
 
@@ -142,10 +184,16 @@ fun NotesApp(vm: AppViewModel, profile: UserProfile) {
         scope.launch { drawerState.open() }
     }
 
-    BackHandler(enabled = drawerState.isOpen || editingId != null || screen != Screen.Home) {
+    fun openVault() {
+        scope.launch { drawerState.close() }
+        if (hasPin) vaultAuth = true else vaultSetPin = true
+    }
+
+    BackHandler(enabled = drawerState.isOpen || editingId != null || extra != null || screen != Screen.Home) {
         when {
             drawerState.isOpen -> scope.launch { drawerState.close() }
             editingId != null -> editingId = null
+            extra != null -> extra = null
             else -> screen = Screen.Home
         }
     }
@@ -161,7 +209,17 @@ fun NotesApp(vm: AppViewModel, profile: UserProfile) {
             AppDrawer(
                 profile = profile,
                 onChangePassword = vm::changePassword,
-                onLogout = vm::logout
+                onLogout = vm::logout,
+                onOpenSecurity = {
+                    scope.launch { drawerState.close() }
+                    editingId = null
+                    extra = Extra.Security
+                },
+                onOpenVault = ::openVault,
+                onImport = {
+                    scope.launch { drawerState.close() }
+                    showImport = true
+                }
             )
         }
     ) {
@@ -177,6 +235,7 @@ fun NotesApp(vm: AppViewModel, profile: UserProfile) {
                         selected = screen,
                         onSelect = {
                             editingId = null
+                            extra = null
                             screen = it
                         }
                     )
@@ -193,28 +252,39 @@ fun NotesApp(vm: AppViewModel, profile: UserProfile) {
                 transitionSpec = {
                     val from = initialState
                     val to = targetState
-                    if (to is Page.Edit) {
-                        // Mở trình sửa: trượt từ dưới lên
-                        (fadeIn(tween(300)) + slideInVertically(tween(350)) { it / 6 }) togetherWith
-                                fadeOut(tween(200))
-                    } else if (from is Page.Edit) {
-                        // Đóng trình sửa: trượt xuống
-                        fadeIn(tween(300)) togetherWith
-                                (fadeOut(tween(200)) + slideOutVertically(tween(300)) { it / 6 })
-                    } else {
-                        // Đổi tab: trượt theo thứ tự các tab trên thanh dưới
-                        val a = (from as Page.Tab).screen.ordinal
-                        val b = (to as Page.Tab).screen.ordinal
-                        val dir = if (b > a) 1 else -1
-                        (fadeIn(tween(320)) + slideInHorizontally(tween(380)) { dir * it / 5 }) togetherWith
-                                (fadeOut(tween(220)) + slideOutHorizontally(tween(320)) { -dir * it / 5 })
+                    when {
+                        to is Page.Edit ->
+                            // Mở trình sửa: trượt từ dưới lên
+                            (fadeIn(tween(300)) + slideInVertically(tween(350)) { it / 6 }) togetherWith
+                                    fadeOut(tween(200))
+
+                        from is Page.Edit ->
+                            // Đóng trình sửa: trượt xuống
+                            fadeIn(tween(300)) togetherWith
+                                    (fadeOut(tween(200)) + slideOutVertically(tween(300)) { it / 6 })
+
+                        to is Page.Sub || from is Page.Sub -> {
+                            // Vào/ra trang phụ: trượt ngang
+                            val dir = if (to is Page.Sub) 1 else -1
+                            (fadeIn(tween(320)) + slideInHorizontally(tween(380)) { dir * it / 5 }) togetherWith
+                                    (fadeOut(tween(220)) + slideOutHorizontally(tween(320)) { -dir * it / 5 })
+                        }
+
+                        else -> {
+                            // Đổi tab: trượt theo thứ tự các tab trên thanh dưới
+                            val a = (from as Page.Tab).screen.ordinal
+                            val b = (to as Page.Tab).screen.ordinal
+                            val dir = if (b > a) 1 else -1
+                            (fadeIn(tween(320)) + slideInHorizontally(tween(380)) { dir * it / 5 }) togetherWith
+                                    (fadeOut(tween(220)) + slideOutHorizontally(tween(320)) { -dir * it / 5 })
+                        }
                     }
                 },
                 label = "pageTransition"
             ) { target ->
                 when (target) {
                     is Page.Edit -> {
-                        val stored = notes.firstOrNull { it.id == target.id }
+                        val stored = (notes + vaultNotes).firstOrNull { it.id == target.id }
                         // Ghi chú khóa: ghép nội dung đã giải mã sau xác thực vào
                         val note = stored?.let { if (it.isLocked) it.copy(content = unlockedContent.orEmpty()) else it }
                         if (note != null) {
@@ -222,8 +292,8 @@ fun NotesApp(vm: AppViewModel, profile: UserProfile) {
                                 note = note,
                                 onMenu = ::openMenu,
                                 onBack = { editingId = null },
-                                onSave = { title, content, fav, locked ->
-                                    vm.updateNote(target.id, title.ifBlank { "Không có tiêu đề" }, content, fav, locked)
+                                onSave = { draft ->
+                                    vm.updateNote(target.id, draft.copy(title = draft.title.ifBlank { "Không có tiêu đề" }))
                                     editingId = null
                                 },
                                 onDelete = {
@@ -231,9 +301,42 @@ fun NotesApp(vm: AppViewModel, profile: UserProfile) {
                                     editingId = null
                                 },
                                 hasPin = hasPin,
-                                onSetPin = vm::setPin
+                                onSetPin = vm::setPin,
+                                onShared = { enc -> vm.logEvent("NOTE_SHARED", if (enc) "Có mã hóa" else "Văn bản thường") }
+                            )
+                        } else {
+                            // Ghi chú đã biến mất (hết giờ tự xóa hoặc đã xóa): thoát trình sửa
+                            LaunchedEffect(Unit) { editingId = null }
+                        }
+                    }
+
+                    is Page.Sub -> when (target.extra) {
+                        Extra.Security -> {
+                            val report by vm.securityReport.collectAsStateWithLifecycle()
+                            val logs by vm.logs.collectAsStateWithLifecycle()
+                            SecurityCenterScreen(
+                                report = report,
+                                logs = logs,
+                                onBack = { extra = null },
+                                onRefresh = vm::refreshSecurity,
+                                onSetPin = vm::setPin,
+                                onSendVerification = vm::sendVerification,
+                                onVerify = vm::verifyIntegrity
                             )
                         }
+
+                        Extra.Vault -> NotesListScreen(
+                            title = "Ghi chú ẩn",
+                            subtitle = "${vaultNotes.size} ghi chú trong kho",
+                            emptyText = "Kho đang trống. Khi soạn ghi chú, bấm \"Ẩn\" để chuyển ghi chú vào đây.",
+                            notes = vaultNotes,
+                            onMenu = { extra = null },
+                            onOpen = ::requestOpen,
+                            onToggleFavorite = vm::toggleFavorite,
+                            onDelete = vm::deleteNote,
+                            leadingIcon = Icons.AutoMirrored.Filled.ArrowBack,
+                            leadingDescription = "Đóng kho"
+                        )
                     }
 
                     is Page.Tab -> when (target.screen) {
@@ -261,12 +364,13 @@ fun NotesApp(vm: AppViewModel, profile: UserProfile) {
                             note = null,
                             onMenu = ::openMenu,
                             onBack = {},
-                            onSave = { title, content, fav, locked ->
-                                vm.addNote(title.ifBlank { "Không có tiêu đề" }, content, fav, locked)
+                            onSave = { draft ->
+                                vm.addNote(draft.copy(title = draft.title.ifBlank { "Không có tiêu đề" }))
                                 screen = Screen.Home
                             },
                             hasPin = hasPin,
-                            onSetPin = vm::setPin
+                            onSetPin = vm::setPin,
+                            onShared = { enc -> vm.logEvent("NOTE_SHARED", if (enc) "Có mã hóa" else "Văn bản thường") }
                         )
 
                         Screen.Favorites -> {
@@ -293,6 +397,7 @@ fun NotesApp(vm: AppViewModel, profile: UserProfile) {
             onDismiss = { pendingNote = null },
             onVerifyPin = vm::verifyPin,
             onUnlocked = {
+                vm.logEvent("NOTE_UNLOCKED")
                 vm.loadContent(n.id) { content ->
                     if (content != null) {
                         unlockedContent = content
@@ -301,6 +406,37 @@ fun NotesApp(vm: AppViewModel, profile: UserProfile) {
                     pendingNote = null
                 }
             }
+        )
+    }
+
+    // Mở kho ghi chú ẩn: chưa có PIN thì đặt trước, sau đó xác thực bằng PIN/vân tay
+    if (vaultSetPin) {
+        SetPinDialog(
+            onDismiss = { vaultSetPin = false },
+            onSubmit = vm::setPin,
+            onDone = { vaultSetPin = false; vaultAuth = true }
+        )
+    }
+    if (vaultAuth) {
+        NoteUnlockDialog(
+            noteTitle = "Kho ghi chú ẩn",
+            dialogTitle = "Mở kho ghi chú ẩn",
+            onDismiss = { vaultAuth = false },
+            onVerifyPin = vm::verifyPin,
+            onUnlocked = {
+                vaultAuth = false
+                vm.logEvent("VAULT_OPENED")
+                editingId = null
+                extra = Extra.Vault
+            }
+        )
+    }
+
+    if (showImport) {
+        ImportNoteDialog(
+            onDismiss = { showImport = false },
+            onImport = vm::importNote,
+            onDone = { showImport = false }
         )
     }
 }

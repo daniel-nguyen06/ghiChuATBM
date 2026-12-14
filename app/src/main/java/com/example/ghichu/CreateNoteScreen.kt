@@ -9,7 +9,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
@@ -38,7 +41,6 @@ import androidx.compose.ui.unit.sp
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import androidx.compose.material.icons.filled.Lock
 
 /**
  * Trang soạn ghi chú kiểu Apple Notes, dùng cho cả TẠO MỚI (note = null) và SỬA.
@@ -50,17 +52,32 @@ fun NoteEditorScreen(
     note: Note?,
     onMenu: () -> Unit,
     onBack: () -> Unit,
-    onSave: (title: String, content: String, favorite: Boolean, locked: Boolean) -> Unit,
+    onSave: (NoteDraft) -> Unit,
     onDelete: (() -> Unit)? = null,
     hasPin: Boolean = false,
-    onSetPin: ((String, (String?) -> Unit) -> Unit)? = null
+    onSetPin: ((String, (String?) -> Unit) -> Unit)? = null,
+    onShared: (encrypted: Boolean) -> Unit = {}
 ) {
     var title by remember(note?.id) { mutableStateOf(note?.title ?: "") }
     var content by remember(note?.id) { mutableStateOf(note?.content ?: "") }
     var favorite by remember(note?.id) { mutableStateOf(note?.isFavorite ?: false) }
     var locked by remember(note?.id) { mutableStateOf(note?.isLocked ?: false) }
+    var hidden by remember(note?.id) { mutableStateOf(note?.isHidden ?: false) }
+    // null = giữ nguyên hẹn giờ hiện có; 0 = tắt; > 0 = tự xóa sau từng đó mili giây kể từ lúc lưu
+    var timerChoice by remember(note?.id) { mutableStateOf<Long?>(null) }
+    val existingExpiry = note?.expiresAt ?: 0L
+    val timerOn = (timerChoice ?: existingExpiry).let { it > 0 }
+
     var showSetPin by remember { mutableStateOf(false) }
+    var afterPin by remember { mutableStateOf<(() -> Unit)?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var showTimer by remember { mutableStateOf(false) }
+    var showShare by remember { mutableStateOf(false) }
+
+    // Khóa/ẩn cần có PIN: chưa có thì bắt đặt trước rồi mới áp dụng
+    fun requirePin(then: () -> Unit) {
+        if (hasPin) then() else { afterPin = then; showSetPin = true }
+    }
 
     val canSave = title.isNotBlank() || content.isNotBlank()
     val dateMillis = remember(note?.id) { note?.createdAt ?: Date().time }
@@ -101,7 +118,65 @@ fun NoteEditorScreen(
                 color = BentoColors.InkSoft
             )
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(12.dp))
+
+            // Hàng công cụ: khóa / ẩn / hẹn giờ / chia sẻ
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                ToolChip(
+                    label = if (locked) "🔒 Đã khóa" else "🔓 Khóa",
+                    active = locked,
+                    activeColor = BentoColors.GreenDeep,
+                    activeEdge = BentoColors.GreenDeepEdge,
+                    onClick = { if (locked) locked = false else requirePin { locked = true } }
+                )
+                ToolChip(
+                    label = if (hidden) "🙈 Đang ẩn" else "👁 Ẩn",
+                    active = hidden,
+                    activeColor = BentoColors.GreenDeep,
+                    activeEdge = BentoColors.GreenDeepEdge,
+                    onClick = { if (hidden) hidden = false else requirePin { hidden = true } }
+                )
+                ToolChip(
+                    label = when {
+                        (timerChoice ?: 0L) > 0 -> "⏱ ${timerLabel(timerChoice!!)}"
+                        timerChoice == null && existingExpiry > 0 -> "⏱ Đang hẹn giờ"
+                        else -> "⏱ Hẹn giờ"
+                    },
+                    active = timerOn,
+                    activeColor = TimedColors.Face,
+                    activeEdge = TimedColors.Edge,
+                    activeTextColor = TimedColors.Accent,
+                    onClick = { showTimer = true }
+                )
+                ToolChip(
+                    label = "↗ Chia sẻ",
+                    active = false,
+                    activeColor = BentoColors.GreenDeep,
+                    activeEdge = BentoColors.GreenDeepEdge,
+                    onClick = { if (canSave) showShare = true }
+                )
+            }
+            if (hidden) {
+                Text(
+                    "Ghi chú sẽ chuyển vào kho ẩn sau khi lưu, chỉ mở được bằng PIN hoặc vân tay.",
+                    fontSize = 12.sp, color = BentoColors.InkSoft
+                )
+            }
+            if (timerOn) {
+                Text(
+                    if ((timerChoice ?: 0L) > 0) "Ghi chú sẽ tự xóa vĩnh viễn sau ${timerLabel(timerChoice!!)} kể từ lúc lưu."
+                    else "Ghi chú này đang có hẹn giờ tự xóa.",
+                    fontSize = 12.sp, color = TimedColors.Accent, fontWeight = FontWeight.Medium
+                )
+            }
+
+            Spacer(Modifier.height(8.dp))
 
             // Tiêu đề
             BasicTextField(
@@ -161,21 +236,6 @@ fun NoteEditorScreen(
                 tint = if (favorite) BentoColors.Danger else BentoColors.InkSoft
             )
 
-            Bento3DIconButton(
-                icon = Icons.Default.Lock,
-                contentDescription = if (locked) "Bỏ khóa ghi chú" else "Khóa ghi chú",
-                onClick = {
-                    when {
-                        locked -> locked = false
-                        hasPin -> locked = true
-                        else -> showSetPin = true      // chưa có PIN: bắt đặt trước
-                    }
-                },
-                color = if (locked) BentoColors.GreenDeep else BentoColors.Surface,
-                edgeColor = if (locked) BentoColors.GreenDeepEdge else BentoColors.SurfaceEdge,
-                tint = if (locked) Color.White else BentoColors.InkSoft
-            )
-
             if (onDelete != null) {
                 Bento3DIconButton(
                     icon = Icons.Default.Delete,
@@ -190,7 +250,17 @@ fun NoteEditorScreen(
             Bento3DIconButton(
                 icon = Icons.Default.Check,
                 contentDescription = "Lưu ghi chú",
-                onClick = { if (canSave) onSave(title.trim(), content.trim(), favorite, locked) },
+                onClick = {
+                    if (canSave) {
+                        // Mốc tự xóa tính từ lúc bấm lưu
+                        val expiresAt = when (val c = timerChoice) {
+                            null -> existingExpiry
+                            0L -> 0L
+                            else -> System.currentTimeMillis() + (c ?: 0L)
+                        }
+                        onSave(NoteDraft(title.trim(), content.trim(), favorite, locked, hidden, expiresAt))
+                    }
+                },
                 color = if (canSave) BentoColors.Green else BentoColors.Grey,
                 edgeColor = if (canSave) BentoColors.GreenEdge else BentoColors.GreyEdge,
                 tint = if (canSave) Color.White else BentoColors.InkSoft
@@ -210,7 +280,52 @@ fun NoteEditorScreen(
         SetPinDialog(
             onDismiss = { showSetPin = false },
             onSubmit = onSetPin,
-            onDone = { showSetPin = false; locked = true }
+            onDone = {
+                showSetPin = false
+                afterPin?.invoke()
+                afterPin = null
+            }
+        )
+    }
+
+    if (showTimer) {
+        TimerDialog(
+            onDismiss = { showTimer = false },
+            onPick = { showTimer = false; timerChoice = it }
+        )
+    }
+
+    if (showShare) {
+        ShareNoteDialog(
+            title = title.trim().ifBlank { "Ghi chú" },
+            content = content.trim(),
+            onDismiss = { showShare = false },
+            onShared = onShared
+        )
+    }
+}
+
+/** Nút nhỏ trong hàng công cụ của trình soạn thảo. */
+@Composable
+private fun ToolChip(
+    label: String,
+    active: Boolean,
+    activeColor: Color,
+    activeEdge: Color,
+    onClick: () -> Unit,
+    activeTextColor: Color = Color.White
+) {
+    Bento3DCard(
+        color = if (active) activeColor else BentoColors.Surface,
+        edgeColor = if (active) activeEdge else BentoColors.SurfaceEdge,
+        shape = RoundedCornerShape(16.dp),
+        depth = 4.dp,
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp),
+        onClick = onClick
+    ) {
+        Text(
+            label, fontSize = 13.sp, fontWeight = FontWeight.Bold,
+            color = if (active) activeTextColor else BentoColors.InkSoft
         )
     }
 }

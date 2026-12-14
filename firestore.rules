@@ -1,0 +1,63 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Đã đăng nhập Firebase Authentication
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // Chỉ chính chủ của tài liệu users/{uid}
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function validName(name) {
+      return name is string && name.size() > 0 && name.size() <= 60;
+    }
+
+    match /users/{uid} {
+      // Hồ sơ: chỉ chủ tài khoản được đọc
+      allow read: if isOwner(uid);
+
+      // Tạo hồ sơ: đúng 3 trường, email phải trùng email trong token, ngày tạo do máy chủ ghi
+      allow create: if isOwner(uid)
+        && request.resource.data.keys().hasOnly(['displayName', 'email', 'createdAt'])
+        && request.resource.data.keys().hasAll(['displayName', 'email', 'createdAt'])
+        && validName(request.resource.data.displayName)
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.createdAt == request.time;
+
+      // Sửa hồ sơ: chỉ được đổi tên hiển thị
+      allow update: if isOwner(uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName'])
+        && validName(request.resource.data.displayName);
+
+      // Không ai được xóa hồ sơ từ ứng dụng
+      allow delete: if false;
+
+      // Nhật ký bảo mật: chủ tài khoản đọc được và chỉ được THÊM MỚI, không sửa, không xóa
+      match /audit/{logId} {
+        allow read: if isOwner(uid);
+
+        allow create: if isOwner(uid)
+          && request.resource.data.keys().hasOnly(['type', 'detail', 'at'])
+          && request.resource.data.keys().hasAll(['type', 'detail', 'at'])
+          && request.resource.data.type is string
+          && request.resource.data.type.size() > 0
+          && request.resource.data.type.size() <= 40
+          && request.resource.data.detail is string
+          && request.resource.data.detail.size() <= 200
+          && request.resource.data.at == request.time;
+
+        allow update, delete: if false;
+      }
+    }
+
+    // Mọi đường dẫn khác đều bị chặn
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "592827251718",
+    "project_id": "ghichu-8d07f",
+    "storage_bucket": "ghichu-8d07f.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:592827251718:android:631fe52a5771eebb28d787",
+        "android_client_info": {
+          "package_name": "com.example.ghichu"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyD3uYeqe0jd7WSBrwShikCDlKQ1qPITg3Y"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

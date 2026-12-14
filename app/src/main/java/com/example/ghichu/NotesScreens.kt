@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -51,20 +52,60 @@ fun NotesListScreen(
     onMenu: () -> Unit,
     onOpen: (Note) -> Unit,
     onToggleFavorite: (Note) -> Unit,
-    onDelete: (Note) -> Unit
+    onDelete: (Note) -> Unit,
+    leadingIcon: ImageVector = Icons.Default.Menu,
+    leadingDescription: String = "Mở menu",
+    searchable: Boolean = true
 ) {
+    var query by remember { mutableStateOf("") }
+
+    // Tìm trên dữ liệu đã giải mã sẵn trong bộ nhớ; bỏ dấu để gõ "gio" vẫn ra "giờ".
+    // Ghi chú khóa không được giải mã nên chỉ tìm theo tiêu đề.
+    val q = remember(query) { query.trim().fold() }
+    val shown = remember(notes, q) {
+        if (q.isEmpty()) notes
+        else notes.filter {
+            it.title.fold().contains(q) || (!it.isLocked && it.content.fold().contains(q))
+        }
+    }
+
     Column(
         Modifier
             .fillMaxSize()
             .padding(start = 16.dp, end = 16.dp, top = 12.dp)
     ) {
-        Entrance(0) { ScreenHeader(title, subtitle, Icons.Default.Menu, "Mở menu", onMenu) }
-        Spacer(Modifier.height(16.dp))
+        Entrance(0) {
+            ScreenHeader(
+                title,
+                if (q.isEmpty()) subtitle else "${shown.size}/${notes.size} kết quả",
+                leadingIcon, leadingDescription, onMenu
+            )
+        }
+        Spacer(Modifier.height(12.dp))
 
-        if (notes.isEmpty()) {
+        if (searchable && notes.isNotEmpty()) {
+            Entrance(1, Modifier.fillMaxWidth()) {
+                Column {
+                    BentoTextField(query, { query = it }, "Tìm theo tiêu đề hoặc nội dung")
+                    if (q.isNotEmpty() && notes.any { it.isLocked }) {
+                        Text(
+                            "Ghi chú đã khóa chỉ được tìm theo tiêu đề.",
+                            fontSize = 11.sp, color = BentoColors.InkSoft,
+                            modifier = Modifier.padding(start = 8.dp, top = 4.dp)
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+
+        if (shown.isEmpty()) {
             Entrance(1, Modifier.fillMaxWidth()) {
                 Bento3DCard(Modifier.fillMaxWidth(), color = BentoColors.Grey, edgeColor = BentoColors.GreyEdge) {
-                    Text(emptyText, color = BentoColors.InkSoft, fontSize = 14.sp)
+                    Text(
+                        if (q.isNotEmpty()) "Không có ghi chú nào khớp \"${query.trim()}\"." else emptyText,
+                        color = BentoColors.InkSoft, fontSize = 14.sp
+                    )
                 }
             }
         } else {
@@ -72,7 +113,7 @@ fun NotesListScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 contentPadding = PaddingValues(bottom = 16.dp)
             ) {
-                itemsIndexed(notes, key = { _, n -> n.id }) { index, note ->
+                itemsIndexed(shown, key = { _, n -> n.id }) { index, note ->
                     Entrance(index.coerceAtMost(8) + 1, Modifier.fillMaxWidth()) {
                         NoteCard(
                             note = note,
@@ -102,10 +143,22 @@ fun NoteCard(
         label = "heart"
     )
 
+    val timed = note.expiresAt > 0
+    val remaining = rememberRemaining(note.expiresAt)
+
     Bento3DCard(
         Modifier.fillMaxWidth(),
-        color = if (note.isFavorite) BentoColors.Mint else BentoColors.Surface,
-        edgeColor = if (note.isFavorite) BentoColors.MintEdge else BentoColors.SurfaceEdge,
+        // Ghi chú hẹn giờ dùng màu hổ phách riêng, không lẫn với ghi chú thường/yêu thích
+        color = when {
+            timed -> TimedColors.Face
+            note.isFavorite -> BentoColors.Mint
+            else -> BentoColors.Surface
+        },
+        edgeColor = when {
+            timed -> TimedColors.Edge
+            note.isFavorite -> BentoColors.MintEdge
+            else -> BentoColors.SurfaceEdge
+        },
         onClick = onOpen
     ) {
         Row(verticalAlignment = Alignment.Top) {
@@ -130,10 +183,17 @@ fun NoteCard(
                     maxLines = 2, overflow = TextOverflow.Ellipsis
                 )
                 Spacer(Modifier.height(10.dp))
-                Text(
-                    formatDate(note.createdAt), fontSize = 12.sp,
-                    color = BentoColors.GreenEdge, fontWeight = FontWeight.Medium
-                )
+                if (timed) {
+                    Text(
+                        "⏱ Tự xóa sau ${formatRemaining(remaining)}",
+                        fontSize = 12.sp, color = TimedColors.Accent, fontWeight = FontWeight.Bold
+                    )
+                } else {
+                    Text(
+                        formatDate(note.createdAt), fontSize = 12.sp,
+                        color = BentoColors.GreenEdge, fontWeight = FontWeight.Medium
+                    )
+                }
             }
             Spacer(Modifier.width(6.dp))
             Column(horizontalAlignment = Alignment.CenterHorizontally) {

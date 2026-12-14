@@ -118,6 +118,7 @@ fun SetPinDialog(
 @Composable
 fun NoteUnlockDialog(
     noteTitle: String,
+    dialogTitle: String = "Ghi chú đã khóa",
     onDismiss: () -> Unit,
     onVerifyPin: (pin: String, onResult: (String?) -> Unit) -> Unit,
     onUnlocked: () -> Unit
@@ -131,7 +132,7 @@ fun NoteUnlockDialog(
     var loading by remember { mutableStateOf(false) }
 
     fun askBiometric() {
-        activity?.let { BiometricHelper.prompt(it, "Mở ghi chú đã khóa", noteTitle, onUnlocked) }
+        activity?.let { BiometricHelper.prompt(it, dialogTitle, noteTitle, onUnlocked) }
     }
     LaunchedEffect(Unit) { if (canBiometric) askBiometric() }
 
@@ -139,7 +140,7 @@ fun NoteUnlockDialog(
         onDismissRequest = { if (!loading) onDismiss() },
         containerColor = BentoColors.Background,
         shape = RoundedCornerShape(28.dp),
-        title = { Text("Ghi chú đã khóa", fontWeight = FontWeight.Bold) },
+        title = { Text(dialogTitle, fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 BentoTextField(

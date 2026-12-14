@@ -43,8 +43,10 @@ import androidx.compose.ui.unit.sp
 @Composable
 fun AuthScreen(
     onLogin: (email: String, password: String, onResult: (String?) -> Unit) -> Unit,
-    onRegister: (name: String, email: String, password: String, onResult: (String?) -> Unit) -> Unit
+    onRegister: (name: String, email: String, password: String, onResult: (String?) -> Unit) -> Unit,
+    onResetPassword: (email: String, onResult: (String?) -> Unit) -> Unit
 ) {
+    var showReset by remember { mutableStateOf(false) }
     var registerMode by remember { mutableStateOf(false) }
     var name by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
@@ -132,6 +134,9 @@ fun AuthScreen(
                         Text(passwordPolicyError, color = BentoColors.Danger, fontSize = 12.sp)
                     }
                     if (registerMode) {
+                        PasswordStrengthMeter(password, email.substringBefore('@'))
+                    }
+                    if (registerMode) {
                         BentoTextField(
                             confirm, { confirm = it; error = null }, "Nhập lại mật khẩu",
                             password = true, isError = mismatch
@@ -171,6 +176,21 @@ fun AuthScreen(
             }
         }
 
+        if (!registerMode) {
+            Entrance(3, Modifier.fillMaxWidth()) {
+                Text(
+                    "Quên mật khẩu?",
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = !loading) { showReset = true }
+                        .padding(8.dp),
+                    fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                    color = BentoColors.InkSoft,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                )
+            }
+        }
+
         Entrance(3, Modifier.fillMaxWidth()) {
             Text(
                 if (registerMode) "Đã có tài khoản? Đăng nhập" else "Chưa có tài khoản? Đăng ký",
@@ -187,5 +207,12 @@ fun AuthScreen(
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center
             )
         }
+    }
+
+    if (showReset) {
+        ResetPasswordDialog(
+            onDismiss = { showReset = false },
+            onSubmit = onResetPassword
+        )
     }
 }

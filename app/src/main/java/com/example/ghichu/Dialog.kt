@@ -43,6 +43,7 @@ fun ChangePasswordDialog(
                 BentoTextField(oldPass, { oldPass = it; serverError = null }, "Mật khẩu hiện tại", password = true)
                 BentoTextField(newPass, { newPass = it; serverError = null }, "Mật khẩu mới", password = true, isError = policyError != null)
                 if (policyError != null) Text(policyError, color = BentoColors.Danger, fontSize = 12.sp)
+                PasswordStrengthMeter(newPass)
                 BentoTextField(confirmPass, { confirmPass = it; serverError = null }, "Nhập lại mật khẩu mới", password = true, isError = mismatch)
                 if (mismatch) Text("Mật khẩu nhập lại không khớp", color = BentoColors.Danger, fontSize = 12.sp)
                 if (serverError != null) Text(serverError!!, color = BentoColors.Danger, fontSize = 13.sp)

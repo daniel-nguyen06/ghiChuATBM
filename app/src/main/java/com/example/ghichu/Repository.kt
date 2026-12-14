@@ -8,176 +8,116 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import java.security.SecureRandom
 import java.security.MessageDigest
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** Lỗi nghiệp vụ có thông điệp an toàn để hiển thị cho người dùng. */
 class AuthException(message: String) : Exception(message)
 
-/** Lưu phiên đăng nhập có thời hạn (chỉ giữ id người dùng, tuyệt đối không lưu mật khẩu). */
-class SessionManager(context: Context, private val dao: SessionDao) {
-    private val prefs = context.applicationContext
-        .getSharedPreferences("session_v2", Context.MODE_PRIVATE)
+/**
+ * Nhật ký bảo mật có chuỗi hash: hash = SHA-256(hash dòng trước | userId | loại | chi tiết | thời điểm).
+ * Ghi nhật ký không bao giờ được làm hỏng luồng chính nên mọi lỗi đều bị nuốt.
+ */
+class AuditLog(private val dao: AuditDao) {
+    private val mutex = Mutex()
+
+    /** Gọi sau khi ghi xong vào DB cục bộ, dùng để sao chép sự kiện lên Firestore. */
+    @Volatile
+    var mirror: ((type: String, detail: String) -> Unit)? = null
 
     private companion object {
-        const val KEY_TOKEN = "token"
-        const val AAD = "session"
-        const val ABSOLUTE_TTL_MS = 30L * 60 * 1000   // 30 minutes
+        const val GENESIS = "GENESIS"
     }
 
-    private fun sha256(bytes: ByteArray) =
-        Codec.encode(MessageDigest.getInstance("SHA-256").digest(bytes))
+    private fun chain(prev: String, userId: Long, type: String, detail: String, at: Long): String =
+        Codec.encode(
+            MessageDigest.getInstance("SHA-256")
+                .digest("$prev|$userId|$type|$detail|$at".toByteArray(Charsets.UTF_8))
+        )
 
-    fun hasToken(): Boolean = prefs.getString(KEY_TOKEN, null) != null
-
-    /** Tạo phiên mới (thay phiên cũ nếu có). */
-    suspend fun create(userId: Long) = withContext(Dispatchers.Default) {
-        revoke()
-        val token = ByteArray(32).also { SecureRandom().nextBytes(it) }
-        val now = System.currentTimeMillis()
-        dao.deleteExpired(now)
-        dao.insert(SessionEntity(
-            userId = userId, tokenHash = sha256(token),
-            createdAt = now, expiresAt = now + ABSOLUTE_TTL_MS
-        ))
-        // Token gốc chỉ nằm trong prefs, đã mã hóa bằng khóa Keystore
-        prefs.edit().putString(KEY_TOKEN, NoteCipher.encrypt(Codec.encode(token), AAD)).apply()
-    }
-
-    /** Trả về userId nếu phiên còn hợp lệ, ngược lại null (và dọn sạch). */
-    suspend fun validate(): Long? = withContext(Dispatchers.Default) {
-        val enc = prefs.getString(KEY_TOKEN, null) ?: return@withContext null
-        val token = try {
-            Codec.decode(NoteCipher.decrypt(enc, AAD))
-        } catch (e: Exception) {
-            prefs.edit().clear().apply(); return@withContext null
+    suspend fun add(userId: Long, type: String, detail: String = "") {
+        withContext(Dispatchers.Default) {
+            runCatching {
+                mutex.withLock {
+                    val prev = dao.last(userId)?.hash ?: GENESIS
+                    val at = System.currentTimeMillis()
+                    dao.insert(
+                        AuditEntity(
+                            userId = userId, type = type, detail = detail, occurredAt = at,
+                            prevHash = prev, hash = chain(prev, userId, type, detail, at)
+                        )
+                    )
+                }
+                mirror?.invoke(type, detail)
+            }
         }
-        val hash = sha256(token)
-        val s = dao.findByHash(hash)
-        if (s == null || s.expiresAt <= System.currentTimeMillis()) {
-            dao.deleteByHash(hash)
-            prefs.edit().clear().apply()
-            return@withContext null
-        }
-        s.userId
     }
 
-    /** Thu hồi phiên hiện tại (đăng xuất). */
-    suspend fun revoke() = withContext(Dispatchers.Default) {
-        prefs.getString(KEY_TOKEN, null)?.let { enc ->
-            runCatching { dao.deleteByHash(sha256(Codec.decode(NoteCipher.decrypt(enc, AAD)))) }
+    fun observe(userId: Long, limit: Int = 40): Flow<List<AuditEntity>> = dao.observe(userId, limit)
+
+    /** Duyệt lại toàn bộ chuỗi; trả về id của dòng đầu tiên bị sửa/mất liên kết. */
+    suspend fun verify(userId: Long): IntegrityResult = withContext(Dispatchers.Default) {
+        val all = dao.all(userId)
+        var expectedPrev = GENESIS
+        for (e in all) {
+            val ok = e.prevHash == expectedPrev &&
+                    e.hash == chain(e.prevHash, e.userId, e.type, e.detail, e.occurredAt)
+            if (!ok) return@withContext IntegrityResult(all.size, e.id)
+            expectedPrev = e.hash
         }
-        prefs.edit().clear().apply()
+        IntegrityResult(all.size, null)
     }
 
-    /** Thu hồi mọi phiên của user (dùng khi đổi mật khẩu). */
-    suspend fun revokeAll(userId: Long) = withContext(Dispatchers.Default) {
-        dao.deleteAllForUser(userId)
-        prefs.edit().clear().apply()
-    }
+    suspend fun failedSince(userId: Long, since: Long): Int =
+        dao.countSince(userId, "LOGIN_FAIL", since) + dao.countSince(userId, "PIN_FAIL", since)
+
+    suspend fun lastAt(userId: Long, type: String): Long? = dao.lastAt(userId, type)
 }
 
-class AuthRepository(private val dao: UserDao) {
+/**
+ * Phần dữ liệu tài khoản nằm trên máy: liên kết uid Firebase với id cục bộ và PIN.
+ * Đăng nhập, mật khẩu và phiên do Firebase Authentication lo (xem CloudAuth).
+ */
+class AuthRepository(private val dao: UserDao, private val audit: AuditLog) {
 
     private companion object {
-        const val MAX_ATTEMPTS = 5          // sai 5 lần thì khóa tạm
+        const val MAX_ATTEMPTS = 5          // sai PIN 5 lần thì khóa tạm
         const val LOCK_MS = 30_000L         // khóa 30 giây
-        const val GENERIC_LOGIN_ERROR = "Email hoặc mật khẩu không đúng"
-        val DUMMY_SALT = ByteArray(16)
     }
 
-    suspend fun register(name: String, email: String, password: String): Result<Long> =
+    /**
+     * Tìm hoặc tạo hàng cục bộ cho tài khoản Firebase và trả về id cục bộ (khóa của ghi chú).
+     * Nếu máy này từng có tài khoản cũ cùng email thì nhận luôn, nên không mất ghi chú đã có.
+     */
+    suspend fun linkLocalUser(uid: String, email: String, name: String, createdAt: Long): Long =
         withContext(Dispatchers.Default) {
-            runCatching {
-                val cleanEmail = email.trim().lowercase()
-                if (name.isBlank()) throw AuthException("Vui lòng nhập tên")
-                Validators.emailError(cleanEmail)?.let { throw AuthException(it) }
-                Validators.passwordError(password)?.let { throw AuthException(it) }
-                if (dao.findByEmail(cleanEmail) != null) throw AuthException("Email đã được đăng ký")
-
-                val salt = PasswordHasher.newSalt()
-                val hash = PasswordHasher.hash(password, salt, PasswordHasher.ITERATIONS)
-                dao.insert(
-                    UserEntity(
-                        email = cleanEmail,
-                        displayName = name.trim(),
-                        passwordHash = Codec.encode(hash),
-                        salt = Codec.encode(salt),
-                        iterations = PasswordHasher.ITERATIONS,
-                        createdAt = System.currentTimeMillis()
-                    )
-                )
+            dao.findByUid(uid)?.let { existing ->
+                if (existing.displayName != name || existing.email != email) {
+                    runCatching { dao.update(existing.copy(displayName = name, email = email)) }
+                }
+                return@withContext existing.id
             }
+            val sameEmail = dao.findByEmail(email)
+            if (sameEmail != null && sameEmail.firebaseUid == null) {
+                dao.update(sameEmail.copy(firebaseUid = uid, displayName = name))
+                return@withContext sameEmail.id
+            }
+            dao.insert(
+                UserEntity(
+                    // Email đã thuộc hàng khác (trường hợp hiếm): dùng email giữ chỗ để không vi phạm ràng buộc duy nhất
+                    email = if (sameEmail == null) email else "$uid@firebase.invalid",
+                    displayName = name,
+                    passwordHash = "", salt = "", iterations = 0,
+                    createdAt = createdAt,
+                    firebaseUid = uid
+                )
+            )
         }
 
-    suspend fun login(email: String, password: String): Result<Long> =
-        withContext(Dispatchers.Default) {
-            runCatching {
-                val user = dao.findByEmail(email.trim().lowercase())
-                if (user == null) {
-                    // Vẫn băm một lần để thời gian phản hồi không lộ email có tồn tại hay không
-                    PasswordHasher.hash(password, DUMMY_SALT, PasswordHasher.ITERATIONS)
-                    throw AuthException(GENERIC_LOGIN_ERROR)
-                }
-
-                val now = System.currentTimeMillis()
-                if (user.lockedUntil > now) {
-                    val seconds = (user.lockedUntil - now + 999) / 1000
-                    throw AuthException("Sai quá nhiều lần. Thử lại sau $seconds giây")
-                }
-
-                val ok = PasswordHasher.verify(
-                    password,
-                    Codec.decode(user.salt),
-                    user.iterations,
-                    Codec.decode(user.passwordHash)
-                )
-                if (!ok) {
-                    val attempts = user.failedAttempts + 1
-                    if (attempts >= MAX_ATTEMPTS) {
-                        dao.update(user.copy(failedAttempts = 0, lockedUntil = now + LOCK_MS))
-                    } else {
-                        dao.update(user.copy(failedAttempts = attempts))
-                    }
-                    throw AuthException(GENERIC_LOGIN_ERROR)
-                }
-
-                if (user.failedAttempts != 0 || user.lockedUntil != 0L) {
-                    dao.update(user.copy(failedAttempts = 0, lockedUntil = 0))
-                }
-                user.id
-            }
-        }
-
-    suspend fun changePassword(userId: Long, oldPassword: String, newPassword: String): Result<Unit> =
-        withContext(Dispatchers.Default) {
-            runCatching {
-                val user = dao.findById(userId) ?: throw AuthException("Tài khoản không tồn tại")
-
-                val ok = PasswordHasher.verify(
-                    oldPassword,
-                    Codec.decode(user.salt),
-                    user.iterations,
-                    Codec.decode(user.passwordHash)
-                )
-                if (!ok) throw AuthException("Mật khẩu hiện tại không đúng")
-
-                Validators.passwordError(newPassword)?.let { throw AuthException(it) }
-                if (newPassword == oldPassword) throw AuthException("Mật khẩu mới phải khác mật khẩu cũ")
-
-                // Salt mới mỗi lần đổi mật khẩu.
-                // Ghi chú không cần mã hóa lại vì khóa AES nằm trong Keystore, không phụ thuộc mật khẩu.
-                val salt = PasswordHasher.newSalt()
-                val hash = PasswordHasher.hash(newPassword, salt, PasswordHasher.ITERATIONS)
-                dao.update(
-                    user.copy(
-                        passwordHash = Codec.encode(hash),
-                        salt = Codec.encode(salt),
-                        iterations = PasswordHasher.ITERATIONS,
-                        failedAttempts = 0,
-                        lockedUntil = 0
-                    )
-                )
-            }
-        }
+    /** Ghi nhật ký đăng nhập sai nếu email này đã có trên máy (không báo gì ra giao diện). */
+    suspend fun logFailedLogin(email: String, source: String) {
+        dao.findByEmail(email.trim().lowercase())?.let { audit.add(it.id, "LOGIN_FAIL", source) }
+    }
 
     suspend fun profile(userId: Long): UserProfile? =
         dao.findById(userId)?.let { UserProfile(it.displayName, it.email, it.createdAt) }
@@ -200,6 +140,7 @@ class AuthRepository(private val dao: UserDao) {
                         pinFailed = 0, pinLockedUntil = 0
                     )
                 )
+                audit.add(userId, "PIN_SET")
             }
         }
 
@@ -224,8 +165,10 @@ class AuthRepository(private val dao: UserDao) {
                     val attempts = user.pinFailed + 1
                     if (attempts >= MAX_ATTEMPTS) {
                         dao.update(user.copy(pinFailed = 0, pinLockedUntil = now + LOCK_MS))
+                        audit.add(userId, "PIN_LOCKED", "Sai PIN $MAX_ATTEMPTS lần, khóa ${LOCK_MS / 1000} giây")
                     } else {
                         dao.update(user.copy(pinFailed = attempts))
+                        audit.add(userId, "PIN_FAIL", "Lần sai thứ $attempts")
                     }
                     throw AuthException("Mã PIN không đúng")
                 }
@@ -238,39 +181,40 @@ class AuthRepository(private val dao: UserDao) {
 
 class NotesRepository(private val dao: NoteDao) {
 
-    fun observe(userId: Long): Flow<List<Note>> =
-        dao.observe(userId)
+    /** hidden = false: danh sách thường; hidden = true: kho ghi chú ẩn. */
+    fun observe(userId: Long, hidden: Boolean): Flow<List<Note>> =
+        dao.observe(userId, hidden)
             .map { list -> list.map { it.toNote(userId) } }
             .flowOn(Dispatchers.Default)
 
-    suspend fun add(userId: Long, title: String, content: String, favorite: Boolean, locked: Boolean) {
+    suspend fun add(userId: Long, d: NoteDraft) {
         withContext(Dispatchers.Default) {
             val aad = userId.toString()
             dao.insert(
                 NoteEntity(
                     userId = userId,
-                    titleEnc = NoteCipher.encrypt(title, aad),
-                    contentEnc = NoteCipher.encrypt(content, aad),
+                    titleEnc = NoteCipher.encrypt(d.title, aad),
+                    contentEnc = NoteCipher.encrypt(d.content, aad),
                     createdAt = System.currentTimeMillis(),
-                    isFavorite = favorite,
-                    isLocked = locked
+                    isFavorite = d.favorite,
+                    isLocked = d.locked,
+                    isHidden = d.hidden,
+                    expiresAt = d.expiresAt
                 )
             )
         }
     }
 
-    suspend fun update(
-        userId: Long, noteId: Long, title: String, content: String,
-        favorite: Boolean, locked: Boolean
-    ) {
+    suspend fun update(userId: Long, noteId: Long, d: NoteDraft) {
         withContext(Dispatchers.Default) {
             // Mã hóa lại bằng IV mới; điều kiện userId ở câu lệnh SQL chặn sửa ghi chú của người khác.
             val aad = userId.toString()
             dao.updateContent(
                 id = noteId, userId = userId,
-                titleEnc = NoteCipher.encrypt(title, aad),
-                contentEnc = NoteCipher.encrypt(content, aad),
-                favorite = favorite, locked = locked
+                titleEnc = NoteCipher.encrypt(d.title, aad),
+                contentEnc = NoteCipher.encrypt(d.content, aad),
+                favorite = d.favorite, locked = d.locked,
+                hidden = d.hidden, expiresAt = d.expiresAt
             )
         }
     }
@@ -286,6 +230,12 @@ class NotesRepository(private val dao: NoteDao) {
 
     suspend fun delete(userId: Long, noteId: Long) = dao.delete(noteId, userId)
 
+    /** Xóa các ghi chú hẹn giờ đã đến hạn. Trả về số ghi chú đã xóa. */
+    suspend fun purgeExpired(userId: Long): Int = dao.deleteExpired(userId, System.currentTimeMillis())
+
+    suspend fun counts(userId: Long): Triple<Int, Int, Int> =
+        Triple(dao.countLocked(userId), dao.countHidden(userId), dao.countTimed(userId))
+
     private fun NoteEntity.toNote(userId: Long): Note {
         val aad = userId.toString()
         return Note(
@@ -295,7 +245,9 @@ class NotesRepository(private val dao: NoteDao) {
             content = if (isLocked) "" else decryptOrPlaceholder(contentEnc, aad),
             createdAt = createdAt,
             isFavorite = isFavorite,
-            isLocked = isLocked
+            isLocked = isLocked,
+            isHidden = isHidden,
+            expiresAt = expiresAt
         )
     }
 

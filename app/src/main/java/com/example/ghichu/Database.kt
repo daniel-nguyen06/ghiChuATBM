@@ -19,10 +19,13 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 /**
- * Bảng người dùng.
- * KHÔNG lưu mật khẩu: chỉ lưu hash PBKDF2 + salt riêng cho từng người dùng.
+ * Bảng người dùng cục bộ. Mật khẩu do Firebase Authentication quản lý nên ở đây KHÔNG có mật khẩu
+ * (passwordHash/salt để rỗng); bảng chỉ giữ liên kết tới uid Firebase và PIN của ghi chú.
  */
-@Entity(tableName = "users", indices = [Index(value = ["email"], unique = true)])
+@Entity(
+    tableName = "users",
+    indices = [Index(value = ["email"], unique = true), Index(value = ["firebaseUid"], unique = true)]
+)
 data class UserEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val email: String,
@@ -37,7 +40,13 @@ data class UserEntity(
     val pinSalt: String? = null,
     @ColumnInfo(defaultValue = "0") val pinIterations: Int = 0,
     @ColumnInfo(defaultValue = "0") val pinFailed: Int = 0,
-    @ColumnInfo(defaultValue = "0") val pinLockedUntil: Long = 0
+    @ColumnInfo(defaultValue = "0") val pinLockedUntil: Long = 0,
+    // Các cột recovery* không còn dùng (xác thực chuyển sang Firebase), giữ lại để không phải xóa cột
+    val recoveryHash: String? = null,
+    val recoverySalt: String? = null,
+    @ColumnInfo(defaultValue = "0") val recoveryIterations: Int = 0,
+    // uid của tài khoản Firebase tương ứng với hàng này; ghi chú vẫn khóa theo id cục bộ
+    val firebaseUid: String? = null
 )
 
 /**
@@ -63,7 +72,10 @@ data class NoteEntity(
     val contentEnc: String,
     val createdAt: Long,
     val isFavorite: Boolean,
-    @ColumnInfo(defaultValue = "0") val isLocked: Boolean = false
+    @ColumnInfo(defaultValue = "0") val isLocked: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val isHidden: Boolean = false,
+    // Thời điểm tự xóa (mili giây); 0 = không hẹn giờ
+    @ColumnInfo(defaultValue = "0") val expiresAt: Long = 0
 )
 
 @Dao
@@ -73,6 +85,9 @@ interface UserDao {
 
     @Query("SELECT * FROM users WHERE email = :email LIMIT 1")
     suspend fun findByEmail(email: String): UserEntity?
+
+    @Query("SELECT * FROM users WHERE firebaseUid = :uid LIMIT 1")
+    suspend fun findByUid(uid: String): UserEntity?
 
     @Query("SELECT * FROM users WHERE id = :id LIMIT 1")
     suspend fun findById(id: Long): UserEntity?
@@ -84,8 +99,9 @@ interface UserDao {
 @Dao
 interface NoteDao {
     // Luôn lọc theo userId: người dùng này không thể đọc ghi chú của người khác.
-    @Query("SELECT * FROM notes WHERE userId = :userId ORDER BY createdAt DESC")
-    fun observe(userId: Long): Flow<List<NoteEntity>>
+    // hidden = false: danh sách thường; hidden = true: kho ghi chú ẩn
+    @Query("SELECT * FROM notes WHERE userId = :userId AND isHidden = :hidden ORDER BY createdAt DESC")
+    fun observe(userId: Long, hidden: Boolean): Flow<List<NoteEntity>>
 
     @Insert
     suspend fun insert(note: NoteEntity): Long
@@ -99,51 +115,65 @@ interface NoteDao {
     // Sửa ghi chú: không đụng tới createdAt nên ngày tạo được giữ nguyên.
     @Query(
         "UPDATE notes SET titleEnc = :titleEnc, contentEnc = :contentEnc, " +
-                "isFavorite = :favorite, isLocked = :locked " +
+                "isFavorite = :favorite, isLocked = :locked, isHidden = :hidden, expiresAt = :expiresAt " +
                 "WHERE id = :id AND userId = :userId"
     )
     suspend fun updateContent(
         id: Long, userId: Long, titleEnc: String, contentEnc: String,
-        favorite: Boolean, locked: Boolean
+        favorite: Boolean, locked: Boolean, hidden: Boolean, expiresAt: Long
     )
+
+    // Xóa ghi chú hẹn giờ đã đến hạn; trả về số ghi chú đã xóa
+    @Query("DELETE FROM notes WHERE userId = :userId AND expiresAt > 0 AND expiresAt <= :now")
+    suspend fun deleteExpired(userId: Long, now: Long): Int
+
+    @Query("SELECT COUNT(*) FROM notes WHERE userId = :userId AND isLocked = 1")
+    suspend fun countLocked(userId: Long): Int
+
+    @Query("SELECT COUNT(*) FROM notes WHERE userId = :userId AND isHidden = 1")
+    suspend fun countHidden(userId: Long): Int
+
+    @Query("SELECT COUNT(*) FROM notes WHERE userId = :userId AND expiresAt > 0")
+    suspend fun countTimed(userId: Long): Int
 
     @Query("DELETE FROM notes WHERE id = :id AND userId = :userId")
     suspend fun delete(id: Long, userId: Long)
 }
 
-/* Kiểm soát phiên đăng nhập */
-@Entity(
-    tableName = "sessions",
-    foreignKeys = [ForeignKey(
-        entity = UserEntity::class,
-        parentColumns = ["id"], childColumns = ["userId"],
-        onDelete = ForeignKey.CASCADE
-    )],
-    indices = [Index(value = ["userId"]), Index(value = ["tokenHash"], unique = true)]
-)
-data class SessionEntity(
+/**
+ * Nhật ký hoạt động bảo mật. Mỗi dòng chứa hash của dòng liền trước (chuỗi hash như blockchain thu nhỏ),
+ * nên sửa hoặc xóa một dòng ở giữa sẽ bị phát hiện khi kiểm tra toàn vẹn.
+ * Không có khóa ngoại để vẫn ghi được các sự kiện liên quan tới tài khoản.
+ */
+@Entity(tableName = "audit_log", indices = [Index(value = ["userId"])])
+data class AuditEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val userId: Long,
-    val tokenHash: String,   // Base64 của SHA-256(token), không lưu token gốc
-    val createdAt: Long,
-    val expiresAt: Long
+    val type: String,
+    val detail: String,
+    val occurredAt: Long,
+    val prevHash: String,
+    val hash: String
 )
 
 @Dao
-interface SessionDao {
-    @Insert suspend fun insert(s: SessionEntity): Long
+interface AuditDao {
+    @Insert suspend fun insert(e: AuditEntity): Long
 
-    @Query("SELECT * FROM sessions WHERE tokenHash = :hash LIMIT 1")
-    suspend fun findByHash(hash: String): SessionEntity?
+    @Query("SELECT * FROM audit_log WHERE userId = :userId ORDER BY id DESC LIMIT :limit")
+    fun observe(userId: Long, limit: Int): Flow<List<AuditEntity>>
 
-    @Query("DELETE FROM sessions WHERE tokenHash = :hash")
-    suspend fun deleteByHash(hash: String)
+    @Query("SELECT * FROM audit_log WHERE userId = :userId ORDER BY id DESC LIMIT 1")
+    suspend fun last(userId: Long): AuditEntity?
 
-    @Query("DELETE FROM sessions WHERE userId = :userId")
-    suspend fun deleteAllForUser(userId: Long)
+    @Query("SELECT * FROM audit_log WHERE userId = :userId ORDER BY id ASC")
+    suspend fun all(userId: Long): List<AuditEntity>
 
-    @Query("DELETE FROM sessions WHERE expiresAt < :now")
-    suspend fun deleteExpired(now: Long)
+    @Query("SELECT COUNT(*) FROM audit_log WHERE userId = :userId AND type = :type AND occurredAt > :since")
+    suspend fun countSince(userId: Long, type: String, since: Long): Int
+
+    @Query("SELECT MAX(occurredAt) FROM audit_log WHERE userId = :userId AND type = :type")
+    suspend fun lastAt(userId: Long, type: String): Long?
 }
 
 val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -171,15 +201,41 @@ val MIGRATION_2_3 = object : Migration(2, 3) {
     }
 }
 
+val MIGRATION_3_4 = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE users ADD COLUMN recoveryHash TEXT")
+        db.execSQL("ALTER TABLE users ADD COLUMN recoverySalt TEXT")
+        db.execSQL("ALTER TABLE users ADD COLUMN recoveryIterations INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE notes ADD COLUMN isHidden INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE notes ADD COLUMN expiresAt INTEGER NOT NULL DEFAULT 0")
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `audit_log` (" +
+                    "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                    "`userId` INTEGER NOT NULL, `type` TEXT NOT NULL, `detail` TEXT NOT NULL, " +
+                    "`occurredAt` INTEGER NOT NULL, `prevHash` TEXT NOT NULL, `hash` TEXT NOT NULL)"
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_audit_log_userId` ON `audit_log` (`userId`)")
+    }
+}
+
+val MIGRATION_4_5 = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE users ADD COLUMN firebaseUid TEXT")
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_users_firebaseUid` ON `users` (`firebaseUid`)")
+        // Phiên đăng nhập giờ do Firebase quản lý
+        db.execSQL("DROP TABLE IF EXISTS `sessions`")
+    }
+}
+
 @Database(
-    entities = [UserEntity::class, NoteEntity::class, SessionEntity::class],
-    version = 3,
+    entities = [UserEntity::class, NoteEntity::class, AuditEntity::class],
+    version = 5,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun userDao(): UserDao
     abstract fun noteDao(): NoteDao
-    abstract fun sessionDao(): SessionDao
+    abstract fun auditDao(): AuditDao
 
     companion object {
         @Volatile
@@ -192,7 +248,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "ghichu.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .build().also { instance = it }
             }
     }
