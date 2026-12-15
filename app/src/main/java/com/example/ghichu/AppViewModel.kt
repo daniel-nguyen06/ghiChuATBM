@@ -28,6 +28,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val audit = AuditLog(db.auditDao())
     private val auth = AuthRepository(db.userDao(), audit)
     private val notesRepo = NotesRepository(db.noteDao())
+    private val drafts = DraftStore(app)
+
+    /** Bản nháp đang soạn dở của người dùng hiện tại (đã mã hóa trên đĩa). */
+    private val _draft = MutableStateFlow<EditorDraft?>(null)
+    val draft: StateFlow<EditorDraft?> = _draft
 
     private val _userId = MutableStateFlow<Long?>(null)
     val userId: StateFlow<Long?> = _userId
@@ -209,6 +214,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _locked.value = false
         _profile.value = null
         _userId.value = null
+        _draft.value = null
         _securityReport.value = null
     }
 
@@ -248,7 +254,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Mở khóa bằng mật khẩu: Firebase xác thực lại (cần mạng). */
+    /** Mở khóa lại luôn bằng MẬT KHẨU tài khoản: Firebase xác thực lại (cần mạng). PIN không dùng ở bước này. */
     fun unlock(password: String, onResult: (String?) -> Unit) {
         val id = _userId.value ?: return
         val email = _profile.value?.email ?: return
@@ -266,20 +272,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Mở khóa bằng PIN: kiểm tra trên máy nên dùng được cả khi không có mạng. */
-    fun unlockWithPin(pin: String, onResult: (String?) -> Unit) {
-        val id = _userId.value ?: return
-        viewModelScope.launch {
-            auth.verifyPin(id, pin)
-                .onSuccess {
-                    _locked.value = false
-                    audit.add(id, "LOGIN_OK", "Mở khóa bằng PIN")
-                    onResult(null)
-                }
-                .onFailure { onResult(it.message ?: "Không mở khóa được") }
-        }
-    }
-
     /** Phát hiện hết phiên: chỉ bật cờ để UI hiện hộp thoại. */
     private fun expireSession() {
         val id = _userId.value ?: return
@@ -293,6 +285,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _sessionExpired.value = false
         doLogout(logIt = false)
     }
+
+    // ---- Bản nháp ----
+
+    /** Đọc bản nháp từ đĩa (gọi khi vào màn hình chính sau đăng nhập/mở khóa). */
+    fun loadDraft(): EditorDraft? {
+        val id = _userId.value ?: return null
+        return drafts.load(id).also { _draft.value = it }
+    }
+
+    /** Lưu bản nháp; null nghĩa là xóa. */
+    fun saveDraft(d: EditorDraft?) {
+        val id = _userId.value ?: return
+        _draft.value = d
+        if (d == null) drafts.clear(id) else drafts.save(id, d)
+    }
+
+    fun clearDraft() = saveDraft(null)
 
     // ---- Ghi chú ----
 

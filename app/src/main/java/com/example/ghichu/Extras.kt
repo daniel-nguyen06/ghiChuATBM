@@ -324,10 +324,8 @@ fun ShareNoteDialog(
                             if (encrypted) ShareCrypto.seal(title, content, password)
                             else "$title\n\n$content"
                         }
-                        val text = if (encrypted) {
-                            "Ghi chú đã mã hóa. Trong ứng dụng Ghi chú, chọn menu > Nhập ghi chú, " +
-                                    "dán toàn bộ nội dung này rồi nhập mật khẩu mình gửi riêng.\n\n$body"
-                        } else body
+                        // Bản mã hóa chỉ gồm đúng một dòng GHICHU1:... để người nhận dễ sao chép
+                        val text = body
                         val send = Intent(Intent.ACTION_SEND).apply {
                             type = "text/plain"
                             putExtra(Intent.EXTRA_SUBJECT, title)

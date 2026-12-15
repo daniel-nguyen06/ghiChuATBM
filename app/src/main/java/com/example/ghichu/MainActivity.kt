@@ -98,7 +98,6 @@ fun NotesRoot(vm: AppViewModel) {
     val profile by vm.profile.collectAsStateWithLifecycle()
     val locked by vm.locked.collectAsStateWithLifecycle()
     val expired by vm.sessionExpired.collectAsStateWithLifecycle()
-    val hasPin by vm.hasPin.collectAsStateWithLifecycle()
 
     when {
         !ready -> Unit
@@ -110,9 +109,7 @@ fun NotesRoot(vm: AppViewModel) {
         profile == null -> Unit
         locked -> LockScreen(
             name = profile!!.name,
-            hasPin = hasPin,
             onUnlock = vm::unlock,
-            onUnlockPin = vm::unlockWithPin,
             onLogout = vm::logout
         )
         else -> NotesApp(vm, profile!!)
@@ -142,8 +139,11 @@ fun NotesApp(vm: AppViewModel, profile: UserProfile) {
     val allNotes by vm.notes.collectAsStateWithLifecycle()
 
     // Mở app là vào Trang chủ (hiển thị ghi chú gần đây)
-    var screen by remember { mutableStateOf(Screen.Home) }
-    var editingId by remember { mutableStateOf<Long?>(null) }
+    // Nếu lần trước thoát khi đang soạn dở thì bản nháp được nạp lại và mở thẳng trình soạn thảo
+    val initialDraft = remember { vm.loadDraft() }
+    var screen by remember { mutableStateOf(if (initialDraft?.noteId == 0L) Screen.Create else Screen.Home) }
+    var editingId by remember { mutableStateOf(initialDraft?.noteId?.takeIf { it != 0L }) }
+    var restoring by remember { mutableStateOf(editingId != null) }
     var extra by remember { mutableStateOf<Extra?>(null) }
     val page: Page = editingId?.let { Page.Edit(it) }
         ?: extra?.let { Page.Sub(it) }
@@ -174,7 +174,13 @@ fun NotesApp(vm: AppViewModel, profile: UserProfile) {
     var unlockedContent by remember { mutableStateOf<String?>(null) } // nội dung đã giải mã, chỉ giữ khi đang sửa
 
     // Rời trình sửa là xóa nội dung đã mở khóa khỏi bộ nhớ
-    LaunchedEffect(editingId) { if (editingId == null) unlockedContent = null }
+    LaunchedEffect(editingId) {
+        if (editingId == null) {
+            unlockedContent = null
+            // Rời trình sửa một ghi chú có sẵn (lưu, xóa hoặc quay lại) là bỏ bản nháp của nó
+            if (vm.draft.value?.let { it.noteId != 0L } == true) vm.clearDraft()
+        }
+    }
 
     fun requestOpen(note: Note) {
         if (note.isLocked) pendingNote = note else editingId = note.id
@@ -288,16 +294,21 @@ fun NotesApp(vm: AppViewModel, profile: UserProfile) {
                         // Ghi chú khóa: ghép nội dung đã giải mã sau xác thực vào
                         val note = stored?.let { if (it.isLocked) it.copy(content = unlockedContent.orEmpty()) else it }
                         if (note != null) {
+                            LaunchedEffect(Unit) { restoring = false }
                             NoteEditorScreen(
                                 note = note,
                                 onMenu = ::openMenu,
                                 onBack = { editingId = null },
+                                draft = vm.draft.value?.takeIf { it.noteId == target.id },
+                                onDraftChange = { d -> vm.saveDraft(d?.copy(noteId = target.id)) },
                                 onSave = { draft ->
                                     vm.updateNote(target.id, draft.copy(title = draft.title.ifBlank { "Không có tiêu đề" }))
+                                    vm.clearDraft()
                                     editingId = null
                                 },
                                 onDelete = {
                                     vm.deleteNote(note)
+                                    vm.clearDraft()
                                     editingId = null
                                 },
                                 hasPin = hasPin,
@@ -306,7 +317,11 @@ fun NotesApp(vm: AppViewModel, profile: UserProfile) {
                             )
                         } else {
                             // Ghi chú đã biến mất (hết giờ tự xóa hoặc đã xóa): thoát trình sửa
-                            LaunchedEffect(Unit) { editingId = null }
+                            // (sau khi khôi phục bản nháp, chờ danh sách ghi chú nạp xong rồi mới kết luận)
+                            LaunchedEffect(Unit) {
+                                if (restoring) delay(2500)
+                                editingId = null
+                            }
                         }
                     }
 
@@ -364,8 +379,11 @@ fun NotesApp(vm: AppViewModel, profile: UserProfile) {
                             note = null,
                             onMenu = ::openMenu,
                             onBack = {},
+                            draft = vm.draft.value?.takeIf { it.noteId == 0L },
+                            onDraftChange = { d -> vm.saveDraft(d?.copy(noteId = 0L)) },
                             onSave = { draft ->
                                 vm.addNote(draft.copy(title = draft.title.ifBlank { "Không có tiêu đề" }))
+                                vm.clearDraft()
                                 screen = Screen.Home
                             },
                             hasPin = hasPin,

@@ -59,13 +59,12 @@ fun NotesListScreen(
 ) {
     var query by remember { mutableStateOf("") }
 
-    // Tìm trên dữ liệu đã giải mã sẵn trong bộ nhớ; bỏ dấu để gõ "gio" vẫn ra "giờ".
     // Ghi chú khóa không được giải mã nên chỉ tìm theo tiêu đề.
     val q = remember(query) { query.trim().fold() }
     val shown = remember(notes, q) {
         if (q.isEmpty()) notes
         else notes.filter {
-            it.title.fold().contains(q) || (!it.isLocked && it.content.fold().contains(q))
+            it.title.fold().contains(q) || (!it.isLocked && RichText.plain(it.content).fold().contains(q))
         }
     }
 
@@ -178,7 +177,7 @@ fun NoteCard(
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    if (note.isLocked) "Ghi chú đã khóa. Bấm để xác thực." else note.content,
+                    if (note.isLocked) "Ghi chú đã khóa. Bấm để xác thực." else RichText.plain(note.content),
                     fontSize = 14.sp, color = BentoColors.InkSoft,
                     maxLines = 2, overflow = TextOverflow.Ellipsis
                 )
